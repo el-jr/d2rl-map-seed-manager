@@ -3,6 +3,7 @@
 
 #include <D2RLPlugin/api.h>
 #include "embedded_arrows.h"
+#include "embedded_bar_buttons.h"
 #include "embedded_modal_bg.h"
 #include "seed_storage.h"
 
@@ -21,7 +22,7 @@ static constexpr D2RL::PluginInfo kPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "map-seed-manager",
 	.name        = "Map Seed Manager",
-	.version     = "3.0.1",
+	.version     = "3.4.4",
 	.author      = "Juni",
 	.description = "Global offline map seed bookmarks with custom titles and past 10 recent seeds.",
 	.flags       = D2RL::PluginFlags::Client,
@@ -37,52 +38,66 @@ static constexpr const char* kEventTarget   = "MapSeedMgr";
 static constexpr int    kRowsPerPage   = 5;
 static constexpr size_t kMaxTitleChars = 32;
 
-// Native left-sidebar Map Seed section aligned pixel-for-pixel with OPTIONS / EXIT DIABLO II
+// Compact icon buttons right-aligned under PLAY, beside D2RLoader's centered Game Settings gear button.
+// Anchored to bottom-center (0.5, 1.0) so alignment holds across all aspect ratios (16:9, 16:10, 21:9, 4:3).
 static constexpr char kSeedBarLayoutJson[] = R"json({
   "type": "Panel",
   "name": "map-seed-manager/SeedBar",
   "fields": {
     "priority": 8200,
-    "anchor": { "x": 0.0, "y": 0.0 },
-    "rect": { "x": 167, "y": 1388, "width": 468, "height": 180 }
+    "anchor": { "x": 0.5, "y": 1.0 },
+    "rect": { "x": -297, "y": -144, "width": 190, "height": 86 }
   },
   "children": [
     {
-      "type": "RectangleWidget",
-      "name": "TopDivider",
+      "type": "ButtonWidget",
+      "name": "RerollBtnOn",
       "fields": {
-        "rect": { "x": 12, "y": 0, "width": 444, "height": 2 },
-        "color": [0.46, 0.37, 0.21, 0.72]
-      }
-    },
-    {
-      "type": "TextBoxWidget",
-      "name": "SeedReadout",
-      "fields": {
-        "rect": { "x": 0, "y": 10, "width": 468, "height": 36 },
-        "text": "MAP SEED",
-        "fontType": "16pt",
-        "style": {
-          "alignment": { "h": "center", "v": "center" },
-          "fontColor": "$FontColorGoldYellow",
-          "pointSize": "$SmallFontSize",
-          "dropShadow": "$DefaultDropShadow"
-        }
+        "rect": { "x": 0, "y": 0, "width": 86, "height": 86 },
+        "filename": "d2rloader/map-seed-manager/reroll-btn",
+        "normalFrame": 0,
+        "hoveredFrame": 1,
+        "pressedFrame": 2,
+        "disabledFrame": 3,
+        "sound": "cursor_select"
       }
     },
     {
       "type": "ButtonWidget",
-      "name": "ManageBtn",
+      "name": "RerollBtnOff",
       "fields": {
-        "rect": { "x": 0, "y": 54, "scale": 1.285 },
-        "filename": "FrontEnd\\HD\\Final\\FrontEnd_ButtonSmall",
-        "pressedFrame": 1,
-        "disabledFrame": 2,
-        "hoveredFrame": 3,
-        "textString": "Map Seeds",
-        "text/style": "$StyleFEButtonText",
-        "pointSize": 25,
-        "textColor": "$LightButtonTextColor",
+        "rect": { "x": 0, "y": 0, "width": 86, "height": 86 },
+        "filename": "d2rloader/map-seed-manager/reroll-off-btn",
+        "normalFrame": 0,
+        "hoveredFrame": 1,
+        "pressedFrame": 2,
+        "disabledFrame": 3,
+        "sound": "cursor_select"
+      }
+    },
+    {
+      "type": "ButtonWidget",
+      "name": "ManageBtnSaved",
+      "fields": {
+        "rect": { "x": 104, "y": 0, "width": 86, "height": 86 },
+        "filename": "d2rloader/map-seed-manager/seeds-saved-btn",
+        "normalFrame": 0,
+        "hoveredFrame": 1,
+        "pressedFrame": 2,
+        "disabledFrame": 3,
+        "sound": "cursor_select"
+      }
+    },
+    {
+      "type": "ButtonWidget",
+      "name": "ManageBtnUnsaved",
+      "fields": {
+        "rect": { "x": 104, "y": 0, "width": 86, "height": 86 },
+        "filename": "d2rloader/map-seed-manager/seeds-unsaved-btn",
+        "normalFrame": 0,
+        "hoveredFrame": 1,
+        "pressedFrame": 2,
+        "disabledFrame": 3,
         "sound": "cursor_select"
       }
     }
@@ -562,11 +577,27 @@ std::atomic<bool> g_uiSyncPending { false };
 std::atomic<bool> g_modalOpenAtomic { false };
 std::atomic<bool> g_titleDirty { false };
 std::atomic<bool> g_resetHandles { false };
+std::atomic<bool> g_rescanSavesPending { false };
 uint64_t          g_lastSyncFrame = 0;
+uint64_t          g_postExitRescanFrame = 0;
 
 bool g_modalOpened   = false;
 bool g_barNeedsSync  = false;
 bool g_modalNeedsSync = false;
+
+bool g_alwaysGenNewMaps      = false;
+int  g_lastShownRerollOn     = -1;
+int  g_lastShownSeedsSaved   = -1;
+bool g_syncToggleFromLoader  = false;
+
+// Frame-driven state machine for toggling D2RLoader's AlwaysGenerateNewMapsToggle
+// when D2RLoaderSettingsPanel hasn't been loaded into memory yet.
+// Stage 0: idle
+// Stage 1: LoadPanel dispatched, waiting up to 6 ticks for widget
+// Stage 2: OpenPanel fallback dispatched, waiting for widget, then close immediately after apply
+int  g_toggleApplyStage   = 0;
+bool g_toggleApplyDesired = false;
+int  g_toggleApplyTicks   = 0;
 
 ULONGLONG   g_lastUiMsgTick = 0;
 std::string g_lastUiMsgCmd;
@@ -606,9 +637,65 @@ static void LoadPluginConfig(const D2RL::PluginContext* ctx) noexcept {
 }
 
 static void ClearCachedWidgetHandles() noexcept {
-	g_charSelectPanel = D2RL::Widgets::InvalidHandle;
-	g_barWidget       = D2RL::Widgets::InvalidHandle;
-	g_modalWidget     = D2RL::Widgets::InvalidHandle;
+	g_charSelectPanel     = D2RL::Widgets::InvalidHandle;
+	g_barWidget           = D2RL::Widgets::InvalidHandle;
+	g_modalWidget         = D2RL::Widgets::InvalidHandle;
+	g_lastShownRerollOn   = -1;
+	g_lastShownSeedsSaved = -1;
+}
+
+static void DispatchAction(const D2RL::PluginContext* ctx, const char* target, const char* command, const char* text = nullptr) noexcept {
+	const D2RL::Widgets::UiAction action {
+		.structSize = D2RL::Widgets::UiActionSize,
+		.flags      = 0,
+		.target     = target,
+		.command    = command,
+		.text       = text,
+	};
+	(void)g_widgets->dispatchUiAction(ctx, &action);
+}
+
+static void RefreshAlwaysGenNewMapsState(const D2RL::PluginContext* /*ctx*/) noexcept {
+	// Always trust the persisted D2RLoader TOML config so an uncommitted widget state can never mask real config.
+	g_alwaysGenNewMaps = SeedMgr::ReadAlwaysGenerateNewMapsFromToml(g_alwaysGenNewMaps);
+}
+
+static bool TryApplyAlwaysGenNewMapsToSettingsPanel(const D2RL::PluginContext* ctx, bool desired) noexcept {
+	if (!D2RL::HasWidgetServiceField(g_widgets, D2RL::WidgetServiceSetToggleStateFieldEnd)) return false;
+	D2RL::Widgets::WidgetHandle settingsPanel = D2RL::Widgets::InvalidHandle;
+	if (g_widgets->findPanel(ctx, "D2RLoaderSettingsPanel", &settingsPanel) != D2RL::Widgets::Result::Success ||
+	    settingsPanel == D2RL::Widgets::InvalidHandle) {
+		return false;
+	}
+	D2RL::Widgets::WidgetHandle toggleH = D2RL::Widgets::InvalidHandle;
+	if (g_widgets->findWidget(ctx, settingsPanel, "AlwaysGenerateNewMapsToggle", &toggleH) != D2RL::Widgets::Result::Success ||
+	    toggleH == D2RL::Widgets::InvalidHandle) {
+		return false;
+	}
+	if (g_widgets->setToggleState(ctx, toggleH, desired) != D2RL::Widgets::Result::Success) {
+		return false;
+	}
+	// SetAlwaysGenerateNewMaps stages the toggle value; ApplyAndClose commits it to live RAM (-resetofflinemaps) & d2rloader.toml.
+	DispatchAction(ctx, "D2RLoaderSettingsPanelMessage", "SetAlwaysGenerateNewMaps", nullptr);
+	DispatchAction(ctx, "D2RLoaderSettingsPanelMessage", "ApplyAndClose", nullptr);
+	const bool persisted = (SeedMgr::ReadAlwaysGenerateNewMapsFromToml(!desired) == desired);
+	D2RL::LogInfoF(ctx, "Map Seed Manager: synced D2RLoader 'Generate new map layouts' -> %s (persisted=%s).",
+		desired ? "ON" : "OFF", persisted ? "true" : "false");
+	return persisted;
+}
+
+static void UpdateSeedBarUi(const D2RL::PluginContext* ctx) noexcept;
+
+static void RequestSetAlwaysGenNewMaps(const D2RL::PluginContext* ctx, bool desired) noexcept {
+	g_alwaysGenNewMaps = desired;
+	UpdateSeedBarUi(ctx);
+	if (!TryApplyAlwaysGenNewMapsToSettingsPanel(ctx, desired)) {
+		// Panel not yet loaded or ignores messages while closed; briefly open, apply + ApplyAndClose.
+		g_toggleApplyDesired = desired;
+		g_toggleApplyStage   = 2;
+		g_toggleApplyTicks   = 0;
+		DispatchAction(ctx, "PanelManager", "OpenPanel", "D2RLoaderSettingsPanel");
+	}
 }
 
 std::mutex  g_titleMutex;
@@ -655,7 +742,10 @@ static void BindClick(const D2RL::PluginContext* ctx, D2RL::Widgets::WidgetHandl
 
 static void BindBarEvents(const D2RL::PluginContext* ctx) noexcept {
 	if (g_barWidget == D2RL::Widgets::InvalidHandle) return;
-	BindClick(ctx, g_barWidget, "ManageBtn", "OpenModal");
+	BindClick(ctx, g_barWidget, "RerollBtnOn", "ToggleNewMaps");
+	BindClick(ctx, g_barWidget, "RerollBtnOff", "ToggleNewMaps");
+	BindClick(ctx, g_barWidget, "ManageBtnSaved", "OpenModal");
+	BindClick(ctx, g_barWidget, "ManageBtnUnsaved", "OpenModal");
 }
 
 static void BindModalEvents(const D2RL::PluginContext* ctx) noexcept {
@@ -691,6 +781,23 @@ static void SetVisible(const D2RL::PluginContext* ctx, D2RL::Widgets::WidgetHand
 	D2RL::Widgets::WidgetHandle h = D2RL::Widgets::InvalidHandle;
 	if (g_widgets->findWidget(ctx, parent, name, &h) == D2RL::Widgets::Result::Success && h != D2RL::Widgets::InvalidHandle) {
 		g_widgets->setWidgetVisible(ctx, h, visible);
+	}
+}
+
+static void SetRect(const D2RL::PluginContext* ctx, D2RL::Widgets::WidgetHandle parent, const char* name, int32_t x, int32_t y, int32_t w, int32_t h) noexcept {
+	if (!D2RL::HasWidgetServiceField(g_widgets, D2RL::WidgetServiceSetWidgetRectFieldEnd)) return;
+	D2RL::Widgets::WidgetHandle wh = D2RL::Widgets::InvalidHandle;
+	if (g_widgets->findWidget(ctx, parent, name, &wh) == D2RL::Widgets::Result::Success && wh != D2RL::Widgets::InvalidHandle) {
+		const D2RL::Widgets::Rect r { x, y, w, h };
+		g_widgets->setWidgetRect(ctx, wh, &r);
+	}
+}
+
+static void SetTooltip(const D2RL::PluginContext* ctx, D2RL::Widgets::WidgetHandle parent, const char* name, const std::string& text) noexcept {
+	if (!D2RL::HasWidgetServiceField(g_widgets, D2RL::WidgetServiceSetTooltipTextFieldEnd)) return;
+	D2RL::Widgets::WidgetHandle h = D2RL::Widgets::InvalidHandle;
+	if (g_widgets->findWidget(ctx, parent, name, &h) == D2RL::Widgets::Result::Success && h != D2RL::Widgets::InvalidHandle) {
+		g_widgets->setTooltipText(ctx, h, text.c_str());
 	}
 }
 
@@ -747,20 +854,62 @@ static void UpdateSeedBarUi(const D2RL::PluginContext* ctx) noexcept {
 	}
 	if (freshlyBound) {
 		BindBarEvents(ctx);
+		g_lastShownRerollOn   = -1;
+		g_lastShownSeedsSaved = -1;
 	}
 	g_barNeedsSync = false;
 
+	// Sync "Generate new map layouts" toggle visual state.
+	// Move the inactive button off-screen in addition to hiding it because hidden D2R ButtonWidgets still intercept hover/tooltips.
+	const int rerollOnInt = g_alwaysGenNewMaps ? 1 : 0;
+	if (g_lastShownRerollOn != rerollOnInt) {
+		SetRect(ctx, g_barWidget, "RerollBtnOn",  g_alwaysGenNewMaps ? 0 : -9999, g_alwaysGenNewMaps ? 0 : -9999, g_alwaysGenNewMaps ? 86 : 0, g_alwaysGenNewMaps ? 86 : 0);
+		SetRect(ctx, g_barWidget, "RerollBtnOff", g_alwaysGenNewMaps ? -9999 : 0, g_alwaysGenNewMaps ? -9999 : 0, g_alwaysGenNewMaps ? 0 : 86, g_alwaysGenNewMaps ? 0 : 86);
+		SetVisible(ctx, g_barWidget, "RerollBtnOn", g_alwaysGenNewMaps);
+		SetVisible(ctx, g_barWidget, "RerollBtnOff", !g_alwaysGenNewMaps);
+		g_lastShownRerollOn = rerollOnInt;
+	}
+	const std::string rerollTip = g_alwaysGenNewMaps
+		? "Generate New Map Layouts: ON\nNew map layout each offline game\nClick to turn OFF"
+		: "Generate New Map Layouts: OFF\nKeeps current offline map layout\nClick to turn ON";
+	SetTooltip(ctx, g_barWidget, "RerollBtnOn", rerollTip);
+	SetTooltip(ctx, g_barWidget, "RerollBtnOff", rerollTip);
+
 	const auto* ch = CurrentChar();
 	if (ch == nullptr) {
-		SetLabel(ctx, g_barWidget, "SeedReadout", "No offline saves");
+		if (g_lastShownSeedsSaved != 0) {
+			SetRect(ctx, g_barWidget, "ManageBtnSaved",   -9999, -9999, 0, 0);
+			SetRect(ctx, g_barWidget, "ManageBtnUnsaved", 104, 0, 86, 86);
+			SetVisible(ctx, g_barWidget, "ManageBtnSaved", false);
+			SetVisible(ctx, g_barWidget, "ManageBtnUnsaved", true);
+			g_lastShownSeedsSaved = 0;
+		}
+		SetTooltip(ctx, g_barWidget, "ManageBtnSaved", "Map Seeds\nNo offline characters found");
+		SetTooltip(ctx, g_barWidget, "ManageBtnUnsaved", "Map Seeds\nNo offline characters found");
 		return;
 	}
 
 	const auto* fav = g_lib.FindFavorite(ch->seed);
-	const std::string& diff = (fav != nullptr && !fav->difficulty.empty()) ? fav->difficulty : ch->difficulty;
-	std::string readout = ch->name + " [" + diff + "]: ";
-	readout += (fav != nullptr) ? TruncateText(fav->title, 18) : SeedMgr::FormatSeedHex(ch->seed);
-	SetLabel(ctx, g_barWidget, "SeedReadout", readout);
+	// When "Generate new map layouts" is enabled, D2R will roll a fresh map on game launch,
+	// so unbind any saved seed visually until the user disables it or clicks USE on a saved seed.
+	const bool isSaved = (!g_alwaysGenNewMaps && fav != nullptr);
+	const int savedInt = isSaved ? 1 : 0;
+	if (g_lastShownSeedsSaved != savedInt) {
+		SetRect(ctx, g_barWidget, "ManageBtnSaved",   isSaved ? 104 : -9999, isSaved ? 0 : -9999, isSaved ? 86 : 0, isSaved ? 86 : 0);
+		SetRect(ctx, g_barWidget, "ManageBtnUnsaved", isSaved ? -9999 : 104, isSaved ? -9999 : 0, isSaved ? 0 : 86, isSaved ? 0 : 86);
+		SetVisible(ctx, g_barWidget, "ManageBtnSaved", isSaved);
+		SetVisible(ctx, g_barWidget, "ManageBtnUnsaved", !isSaved);
+		g_lastShownSeedsSaved = savedInt;
+	}
+
+	const std::string& savedDiff = (fav != nullptr && !fav->difficulty.empty()) ? fav->difficulty : ch->difficulty;
+	const std::string manageTip = isSaved
+		? (fav->title + " [" + savedDiff + "]")
+		: (g_alwaysGenNewMaps
+			? ("Unsaved - New Map Each Game (" + ch->difficulty + ")")
+			: ("Unsaved - " + ch->difficulty + " (" + SeedMgr::FormatSeedHex(ch->seed) + ")"));
+	SetTooltip(ctx, g_barWidget, "ManageBtnSaved", manageTip);
+	SetTooltip(ctx, g_barWidget, "ManageBtnUnsaved", manageTip);
 }
 
 static void UpdateSeedModalUi(const D2RL::PluginContext* ctx) noexcept {
@@ -923,6 +1072,10 @@ static void ApplySeedToCurrentCharacter(const D2RL::PluginContext* ctx, uint32_t
 		}
 		g_lib.RecordRecent(targetSeed, ch->name, ch->difficulty);
 		g_editingSeed = 0;
+		// If "Generate new map layouts" is enabled, turn it OFF so D2R keeps the seed the user just applied.
+		if (g_alwaysGenNewMaps) {
+			RequestSetAlwaysGenNewMaps(ctx, false);
+		}
 		if (diffChanged) {
 			D2RL::LogInfoF(ctx, "Map Seed Manager: applied %s (%s) to %s [%s -> %s].",
 				SeedMgr::FormatSeedHex(targetSeed).c_str(),
@@ -1031,6 +1184,52 @@ static void SyncMainMenuOnUiThread(const D2RL::PluginContext* ctx, void*) noexce
 		ClearCachedWidgetHandles();
 	}
 
+	// Complete deferred D2RLoaderSettingsPanel toggle sync if panel wasn't loaded on click
+	if (g_toggleApplyStage != 0) {
+		++g_toggleApplyTicks;
+		if (TryApplyAlwaysGenNewMapsToSettingsPanel(ctx, g_toggleApplyDesired)) {
+			// ApplyAndClose already closes D2RLoaderSettingsPanel; close explicitly just in case.
+			if (g_toggleApplyStage == 2) {
+				DispatchAction(ctx, "PanelManager", "ClosePanel", "D2RLoaderSettingsPanel");
+			}
+			g_toggleApplyStage = 0;
+			g_toggleApplyTicks = 0;
+			g_barNeedsSync = true;
+		} else if (g_toggleApplyStage == 2 && g_toggleApplyTicks >= 12) {
+			DispatchAction(ctx, "PanelManager", "ClosePanel", "D2RLoaderSettingsPanel");
+			g_toggleApplyStage = 0;
+			g_toggleApplyTicks = 0;
+			RefreshAlwaysGenNewMapsState(ctx);
+			g_barNeedsSync = true;
+		}
+	}
+
+	if (g_rescanSavesPending.exchange(false, std::memory_order_acq_rel)) {
+		RefreshCharacters(false);
+		if (const auto* ch = CurrentChar(); ch != nullptr) {
+			g_lib.RecordRecent(ch->seed, ch->name, ch->difficulty);
+		}
+		RefreshAlwaysGenNewMapsState(ctx);
+		g_barNeedsSync = true;
+		if (!g_inGame.load(std::memory_order_acquire)) {
+			// Schedule one extra rescan shortly after returning to Character Select in case D2R was still flushing .d2s.
+			g_postExitRescanFrame = g_lastSyncFrame + 25;
+		}
+	} else if (g_postExitRescanFrame != 0 && g_lastSyncFrame >= g_postExitRescanFrame && !g_inGame.load(std::memory_order_acquire)) {
+		g_postExitRescanFrame = 0;
+		RefreshCharacters(true);
+		if (const auto* ch = CurrentChar(); ch != nullptr) {
+			g_lib.RecordRecent(ch->seed, ch->name, ch->difficulty);
+		}
+		g_barNeedsSync = true;
+	}
+
+	if (g_syncToggleFromLoader) {
+		g_syncToggleFromLoader = false;
+		RefreshAlwaysGenNewMapsState(ctx);
+		g_barNeedsSync = true;
+	}
+
 	if (g_modalOpened) {
 		D2RL::Panels::PanelInfo info {};
 		info.structSize = D2RL::Panels::PanelInfoSize;
@@ -1076,6 +1275,7 @@ static void SyncMainMenuOnUiThread(const D2RL::PluginContext* ctx, void*) noexce
 
 	if (showBar && !barIsOpen) {
 		RefreshCharacters(true);
+		RefreshAlwaysGenNewMapsState(ctx);
 		if (haveBarInfo && barInfo.presentationState == D2RL::Panels::PresentationState::Unknown) {
 			g_panels->closePanel(ctx, g_barHandle);
 		}
@@ -1104,7 +1304,11 @@ static void SyncMainMenuOnUiThread(const D2RL::PluginContext* ctx, void*) noexce
 static void __cdecl OnOverlayFrame(const D2RL::PluginContext* ctx, const D2RL::Overlay::Frame* frame, void*) noexcept {
 	if (ctx == nullptr || frame == nullptr || g_stopping.load(std::memory_order_acquire)) return;
 	const uint64_t f = frame->frameNumber;
-	const bool urgent = g_titleDirty.load(std::memory_order_acquire) || g_resetHandles.load(std::memory_order_acquire);
+	const bool urgent = g_titleDirty.load(std::memory_order_acquire) ||
+	                    g_resetHandles.load(std::memory_order_acquire) ||
+	                    g_rescanSavesPending.load(std::memory_order_acquire) ||
+	                    (g_toggleApplyStage != 0) ||
+	                    g_syncToggleFromLoader;
 	if ((urgent || f >= g_lastSyncFrame + 5) && g_threads != nullptr) {
 		bool expected = false;
 		if (g_uiSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -1123,10 +1327,7 @@ static void __cdecl OnGameplayEvent(const D2RL::PluginContext* ctx, const D2RL::
 		case D2RL::Lifecycle::GameplayEventKind::LocalPlayerReady:
 			g_inGame.store(true, std::memory_order_release);
 			g_resetHandles.store(true, std::memory_order_release);
-			RefreshCharacters(false);
-			if (const auto* ch = CurrentChar(); ch != nullptr) {
-				g_lib.RecordRecent(ch->seed, ch->name, ch->difficulty);
-			}
+			g_rescanSavesPending.store(true, std::memory_order_release);
 			if (g_threads != nullptr) {
 				g_threads->runOnUiThread(ctx, SyncMainMenuOnUiThread, nullptr);
 			}
@@ -1135,10 +1336,7 @@ static void __cdecl OnGameplayEvent(const D2RL::PluginContext* ctx, const D2RL::
 		case D2RL::Lifecycle::GameplayEventKind::GameLeft:
 			g_inGame.store(false, std::memory_order_release);
 			g_resetHandles.store(true, std::memory_order_release);
-			RefreshCharacters(false);
-			if (const auto* ch = CurrentChar(); ch != nullptr) {
-				g_lib.RecordRecent(ch->seed, ch->name, ch->difficulty);
-			}
+			g_rescanSavesPending.store(true, std::memory_order_release);
 			if (g_threads != nullptr) {
 				g_threads->runOnUiThread(ctx, SyncMainMenuOnUiThread, nullptr);
 			}
@@ -1151,6 +1349,20 @@ static void __cdecl OnGameplayEvent(const D2RL::PluginContext* ctx, const D2RL::
 
 static auto __cdecl OnUiMessage(const D2RL::PluginContext* ctx, const D2RL::SharedEvents::UiMessageEvent* event, void*) noexcept -> D2RL::SharedEvents::UiMessageAction {
 	if (ctx == nullptr || event == nullptr || event->target == nullptr || event->command == nullptr) {
+		return D2RL::SharedEvents::UiMessageAction::Continue;
+	}
+	if (std::strcmp(event->target, "D2RLoaderSettingsPanelMessage") == 0) {
+		if (std::strcmp(event->command, "SetAlwaysGenerateNewMaps") == 0 ||
+		    std::strcmp(event->command, "ApplyAndClose") == 0) {
+			g_syncToggleFromLoader = true;
+		}
+		return D2RL::SharedEvents::UiMessageAction::Continue;
+	}
+	if (std::strcmp(event->target, "OptionsPanelMessage") == 0) {
+		if (std::strcmp(event->command, "AcceptChanges") == 0 ||
+		    std::strcmp(event->command, "ResetToDefaults") == 0) {
+			g_syncToggleFromLoader = true;
+		}
 		return D2RL::SharedEvents::UiMessageAction::Continue;
 	}
 	if (std::strcmp(event->target, kEventTarget) != 0) {
@@ -1179,11 +1391,11 @@ static auto __cdecl OnUiMessage(const D2RL::PluginContext* ctx, const D2RL::Shar
 			UpdateSeedBarUi(ctx);
 			UpdateSeedModalUi(ctx);
 		}
-	} else if (std::strcmp(cmd, "Reroll") == 0) {
-		const uint32_t fresh = SeedMgr::GenerateRandomSeed();
-		ApplySeedToCurrentCharacter(ctx, fresh, "reroll");
+	} else if (std::strcmp(cmd, "ToggleNewMaps") == 0) {
+		RequestSetAlwaysGenNewMaps(ctx, !g_alwaysGenNewMaps);
 	} else if (std::strcmp(cmd, "OpenModal") == 0) {
 		RefreshCharacters(true);
+		UpdateSeedBarUi(ctx);
 		g_editingSeed = 0;
 		{
 			std::lock_guard<std::mutex> lock(g_titleMutex);
@@ -1296,6 +1508,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	}
 
 	LoadPluginConfig(context);
+	g_alwaysGenNewMaps = SeedMgr::ReadAlwaysGenerateNewMapsFromToml(false);
 	g_lib.maxRecent = g_cfgMaxRecent;
 	g_lib.Load();
 	RefreshCharacters(false);
@@ -1318,6 +1531,14 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/arrow-prev.lowend.sprite", kArrowPrevLowendSprite, sizeof(kArrowPrevLowendSprite)) ||
 	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/arrow-next.sprite", kArrowNextSprite, sizeof(kArrowNextSprite)) ||
 	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/arrow-next.lowend.sprite", kArrowNextLowendSprite, sizeof(kArrowNextLowendSprite)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/reroll-btn.sprite", BarButtonSprites::kRerollHi, sizeof(BarButtonSprites::kRerollHi)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/reroll-btn.lowend.sprite", BarButtonSprites::kRerollLo, sizeof(BarButtonSprites::kRerollLo)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/reroll-off-btn.sprite", BarButtonSprites::kRerollOffHi, sizeof(BarButtonSprites::kRerollOffHi)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/reroll-off-btn.lowend.sprite", BarButtonSprites::kRerollOffLo, sizeof(BarButtonSprites::kRerollOffLo)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/seeds-saved-btn.sprite", BarButtonSprites::kSeedsSavedHi, sizeof(BarButtonSprites::kSeedsSavedHi)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/seeds-saved-btn.lowend.sprite", BarButtonSprites::kSeedsSavedLo, sizeof(BarButtonSprites::kSeedsSavedLo)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/seeds-unsaved-btn.sprite", BarButtonSprites::kSeedsUnsavedHi, sizeof(BarButtonSprites::kSeedsUnsavedHi)) ||
+	    !RegisterStaticResource(context, "data/hd/global/ui/d2rloader/map-seed-manager/seeds-unsaved-btn.lowend.sprite", BarButtonSprites::kSeedsUnsavedLo, sizeof(BarButtonSprites::kSeedsUnsavedLo)) ||
 	    !RegisterStaticResource(context, "data/global/ui/layouts/map-seed-manager/SeedBarhd.json", kSeedBarLayoutJson, sizeof(kSeedBarLayoutJson) - 1) ||
 	    !RegisterStaticResource(context, "data/global/ui/layouts/map-seed-manager/SeedModalhd.json", kSeedModalLayoutJson, sizeof(kSeedModalLayoutJson) - 1)) {
 		D2RL::LogError(context, "Map Seed Manager: failed to register UI layouts.");

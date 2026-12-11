@@ -98,6 +98,17 @@ inline std::wstring GetLibraryJsonPath() {
 	return GetDataDir() + L"\\map-seeds.json";
 }
 
+inline std::wstring GetD2RLoaderTomlPath() {
+	wchar_t exePath[MAX_PATH] {};
+	DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+	std::wstring dir(exePath, n);
+	auto pos = dir.find_last_of(L"\\/");
+	if (pos != std::wstring::npos) {
+		dir.resize(pos);
+	}
+	return dir + L"\\d2rloader\\config\\d2rloader.toml";
+}
+
 inline uint32_t ComputeD2sChecksum(const std::vector<uint8_t>& data) {
 	uint32_t chk = 0;
 	for (size_t i = 0; i < data.size(); ++i) {
@@ -130,6 +141,44 @@ inline bool ReadFileBytes(const std::wstring& path, std::vector<uint8_t>& out) {
 	BOOL ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr);
 	CloseHandle(h);
 	return ok && read == out.size();
+}
+
+inline bool ReadAlwaysGenerateNewMapsFromToml(bool defaultVal = false) {
+	std::vector<uint8_t> bytes;
+	if (!ReadFileBytes(GetD2RLoaderTomlPath(), bytes)) return defaultVal;
+	std::string text(bytes.begin(), bytes.end());
+	size_t pos = 0;
+	bool inD2RLoaderSection = false;
+	while (pos < text.size()) {
+		size_t nl = text.find('\n', pos);
+		if (nl == std::string::npos) nl = text.size();
+		std::string line = text.substr(pos, nl - pos);
+		pos = (nl < text.size()) ? (nl + 1) : text.size();
+
+		size_t s = 0;
+		while (s < line.size() && (line[s] == ' ' || line[s] == '\t' || line[s] == '\r')) ++s;
+		size_t e = line.size();
+		while (e > s && (line[e - 1] == ' ' || line[e - 1] == '\t' || line[e - 1] == '\r')) --e;
+		if (s >= e || line[s] == '#') continue;
+
+		if (line[s] == '[') {
+			std::string sec = line.substr(s, e - s);
+			inD2RLoaderSection = (sec == "[d2rloader]");
+			continue;
+		}
+		if (!inD2RLoaderSection) continue;
+		size_t eq = line.find('=', s);
+		if (eq == std::string::npos || eq >= e) continue;
+
+		size_t ke = eq;
+		while (ke > s && (line[ke - 1] == ' ' || line[ke - 1] == '\t')) --ke;
+		if (line.compare(s, ke - s, "always_generate_new_maps") == 0) {
+			size_t vs = eq + 1;
+			while (vs < e && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+			return line.compare(vs, 4, "true") == 0;
+		}
+	}
+	return defaultVal;
 }
 
 inline bool WriteFileBytesAtomic(const std::wstring& path, const std::vector<uint8_t>& data) {
