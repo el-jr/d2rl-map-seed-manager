@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <D2RLPlugin/api.h>
+#include "controller_input.h"
 #include "embedded_arrows.h"
 #include "embedded_bar_buttons.h"
 #include "embedded_modal_bg.h"
@@ -22,7 +23,7 @@ static constexpr D2RL::PluginInfo kPluginInfo {
 	.abiVersion  = D2RL_PLUGIN_ABI_VERSION,
 	.id          = "map-seed-manager",
 	.name        = "Map Seed Manager",
-	.version     = "3.4.4",
+	.version     = "3.5.0",
 	.author      = "Juni",
 	.description = "Global offline map seed bookmarks with custom titles and past 10 recent seeds.",
 	.flags       = D2RL::PluginFlags::Client,
@@ -261,6 +262,14 @@ static constexpr char kSeedModalLayoutJson[] = R"json({
             "textString": "SAVE SEED",
             "pointSize": 38,
             "textColor": "$FontColorGoldYellow"
+          }
+        },
+        {
+          "type": "RectangleWidget",
+          "name": "ControllerRowHighlight",
+          "fields": {
+            "rect": { "x": 102, "y": 304, "width": 1614, "height": 70 },
+            "color": [0.78, 0.62, 0.24, 0.22]
           }
         },
         {
@@ -530,6 +539,21 @@ static constexpr char kSeedModalLayoutJson[] = R"json({
             "onClickMessage": "PanelManager:ClosePanel:map-seed-manager/SeedModal",
             "textColor": "$FontColorWhite"
           }
+        },
+        {
+          "type": "TextBoxWidget",
+          "name": "ControllerHints",
+          "fields": {
+            "rect": { "x": 110, "y": 852, "width": 1598, "height": 34 },
+            "text": "A: Use   |   X: Quick Save   |   Y: Del   |   LB/RB: Char   |   View: Favs/Recent   |   B: Close",
+            "fontType": "16pt",
+            "style": {
+              "alignment": { "h": "center", "v": "center" },
+              "fontColor": "$FontColorGoldYellow",
+              "pointSize": "$SmallFontSize",
+              "dropShadow": "$DefaultDropShadow"
+            }
+          }
         }
       ]
     }
@@ -565,11 +589,20 @@ static constexpr char kDefaultConfigToml[] =
 	"sync_difficulty = true\n"
 	"\n"
 	"# Number of recent seeds to keep in history (1 to 50).\n"
-	"max_recent = 10\n";
+	"max_recent = 10\n"
+	"\n"
+	"# Enable gamepad/controller shortcuts (L3 toggle new maps, R3 open modal, D-Pad/A/B/X/Y in modal).\n"
+	"controller_enabled = true\n";
 
-bool   g_cfgAutoCloseOnUse = false;
-bool   g_cfgSyncDifficulty = true;
-size_t g_cfgMaxRecent      = SeedMgr::kMaxRecentSeeds;
+bool   g_cfgAutoCloseOnUse    = false;
+bool   g_cfgSyncDifficulty    = true;
+bool   g_cfgControllerEnabled = true;
+size_t g_cfgMaxRecent         = SeedMgr::kMaxRecentSeeds;
+
+ControllerInput::Poller g_controller;
+bool                    g_controllerActiveInModal = false;
+bool                    g_focusModalOnBind        = false;
+int                     g_selectedRow             = 0;
 
 std::atomic<bool> g_inGame { false };
 std::atomic<bool> g_stopping { false };
@@ -628,12 +661,15 @@ static void LoadPluginConfig(const D2RL::PluginContext* ctx) noexcept {
 			if (n < 1) n = 1;
 			if (n > 50) n = 50;
 			g_cfgMaxRecent = static_cast<size_t>(n);
+		} else if (std::strcmp(line, "controller_enabled") == 0) {
+			g_cfgControllerEnabled = (std::strncmp(val, "true", 4) == 0);
 		}
 	}
-	D2RL::LogInfoF(ctx, "Map Seed Manager config: auto_close_on_use=%s, sync_difficulty=%s, max_recent=%zu.",
+	D2RL::LogInfoF(ctx, "Map Seed Manager config: auto_close_on_use=%s, sync_difficulty=%s, max_recent=%zu, controller_enabled=%s.",
 		g_cfgAutoCloseOnUse ? "true" : "false",
 		g_cfgSyncDifficulty ? "true" : "false",
-		g_cfgMaxRecent);
+		g_cfgMaxRecent,
+		g_cfgControllerEnabled ? "true" : "false");
 }
 
 static void ClearCachedWidgetHandles() noexcept {
@@ -925,6 +961,16 @@ static void UpdateSeedModalUi(const D2RL::PluginContext* ctx) noexcept {
 	}
 	if (freshlyBound) {
 		BindModalEvents(ctx);
+		if (g_focusModalOnBind) {
+			g_focusModalOnBind = false;
+			if (D2RL::HasWidgetServiceField(g_widgets, D2RL::WidgetServiceFocusWidgetFieldEnd)) {
+				D2RL::Widgets::WidgetHandle focusH = D2RL::Widgets::InvalidHandle;
+				if (g_widgets->findWidget(ctx, g_modalWidget, "CloseBtn", &focusH) == D2RL::Widgets::Result::Success &&
+				    focusH != D2RL::Widgets::InvalidHandle) {
+					(void)g_widgets->focusWidget(ctx, focusH);
+				}
+			}
+		}
 	}
 	g_modalNeedsSync = false;
 
@@ -1012,6 +1058,31 @@ static void UpdateSeedModalUi(const D2RL::PluginContext* ctx) noexcept {
 		SetVisible(ctx, g_modalWidget, useName, true);
 		SetVisible(ctx, g_modalWidget, editName, true);
 		SetVisible(ctx, g_modalWidget, delName, !g_showRecent);
+	}
+
+	// Controller visual feedback (hidden for Mouse & Keyboard users until a controller is used)
+	const int pageStart = g_page * kRowsPerPage;
+	int rowsOnPage = totalItems - pageStart;
+	if (rowsOnPage < 0) rowsOnPage = 0;
+	if (rowsOnPage > kRowsPerPage) rowsOnPage = kRowsPerPage;
+	if (rowsOnPage == 0) {
+		g_selectedRow = 0;
+	} else {
+		if (g_selectedRow >= rowsOnPage) g_selectedRow = rowsOnPage - 1;
+		if (g_selectedRow < 0) g_selectedRow = 0;
+	}
+
+	if (g_controllerActiveInModal) {
+		SetVisible(ctx, g_modalWidget, "ControllerHints", true);
+		if (rowsOnPage > 0) {
+			SetRect(ctx, g_modalWidget, "ControllerRowHighlight", 102, 304 + g_selectedRow * 82, 1614, 70);
+			SetVisible(ctx, g_modalWidget, "ControllerRowHighlight", true);
+		} else {
+			SetVisible(ctx, g_modalWidget, "ControllerRowHighlight", false);
+		}
+	} else {
+		SetVisible(ctx, g_modalWidget, "ControllerHints", false);
+		SetVisible(ctx, g_modalWidget, "ControllerRowHighlight", false);
 	}
 }
 
@@ -1101,6 +1172,164 @@ static void ApplySeedToCurrentCharacter(const D2RL::PluginContext* ctx, uint32_t
 		}
 	} else {
 		D2RL::LogErrorF(ctx, "Map Seed Manager: failed to write seed to %s.d2s.", ch->name.c_str());
+	}
+}
+
+static void CloseSeedModal(const D2RL::PluginContext* ctx) noexcept {
+	if (!g_modalOpened) return;
+	g_panels->closePanel(ctx, g_modalHandle);
+	g_modalOpened = false;
+	g_modalNeedsSync = false;
+	g_modalOpenAtomic.store(false, std::memory_order_release);
+	g_modalWidget = D2RL::Widgets::InvalidHandle;
+	g_editingSeed = 0;
+	g_controllerActiveInModal = false;
+	g_focusModalOnBind = false;
+}
+
+static void OpenSeedModal(const D2RL::PluginContext* ctx, bool fromController) noexcept {
+	RefreshCharacters(true);
+	UpdateSeedBarUi(ctx);
+	g_editingSeed = 0;
+	g_selectedRow = 0;
+	g_controllerActiveInModal = fromController;
+	g_focusModalOnBind = fromController;
+	{
+		std::lock_guard<std::mutex> lock(g_titleMutex);
+		g_titleDraft.clear();
+	}
+	g_modalWidget = D2RL::Widgets::InvalidHandle;
+	if (g_panels->openPanel(ctx, g_modalHandle) == D2RL::Panels::Result::Success) {
+		g_modalOpened = true;
+		g_modalNeedsSync = true;
+		g_modalOpenAtomic.store(true, std::memory_order_release);
+		UpdateSeedModalUi(ctx);
+	}
+}
+
+static void PerformQuickSaveCurrentSeed(const D2RL::PluginContext* ctx) noexcept {
+	const auto* ch = CurrentChar();
+	if (ch == nullptr || ch->seed == 0) return;
+	const auto* existing = g_lib.FindFavorite(ch->seed);
+	const std::string title = (existing != nullptr && !existing->title.empty())
+		? existing->title
+		: (ch->difficulty + " " + SeedMgr::FormatSeedHex(ch->seed));
+	g_lib.UpsertFavorite(ch->seed, title, ch->difficulty);
+	g_editingSeed = 0;
+	g_showRecent = false;
+	g_page = 0;
+	g_selectedRow = 0;
+	UpdateSeedBarUi(ctx);
+	UpdateSeedModalUi(ctx);
+}
+
+static void UseRowInModal(const D2RL::PluginContext* ctx, int row) noexcept {
+	if (row < 0 || row >= kRowsPerPage) return;
+	const int idx = g_page * kRowsPerPage + row;
+	if (!g_showRecent && idx < static_cast<int>(g_lib.favorites.size())) {
+		const auto& f = g_lib.favorites[static_cast<size_t>(idx)];
+		ApplySeedToCurrentCharacter(ctx, f.seed, f.title.c_str(), f.difficulty);
+	} else if (g_showRecent && idx < static_cast<int>(g_lib.recent.size())) {
+		const auto& r = g_lib.recent[static_cast<size_t>(idx)];
+		const auto* fav = g_lib.FindFavorite(r.seed);
+		const std::string& diff = (fav != nullptr && !fav->difficulty.empty()) ? fav->difficulty : r.difficulty;
+		ApplySeedToCurrentCharacter(ctx, r.seed, "recent", diff);
+	}
+}
+
+static void DelRowInModal(const D2RL::PluginContext* ctx, int row) noexcept {
+	if (row < 0 || row >= kRowsPerPage || g_showRecent) return;
+	const int idx = g_page * kRowsPerPage + row;
+	if (idx < static_cast<int>(g_lib.favorites.size())) {
+		const uint32_t removed = g_lib.favorites[static_cast<size_t>(idx)].seed;
+		if (g_editingSeed == removed) g_editingSeed = 0;
+		g_lib.RemoveFavorite(removed);
+		UpdateSeedBarUi(ctx);
+		UpdateSeedModalUi(ctx);
+	}
+}
+
+static void PollControllerOnUiThread(const D2RL::PluginContext* ctx) noexcept {
+	if (!g_cfgControllerEnabled || !g_controller.IsAvailable()) return;
+	if (!g_controller.Poll(g_lastSyncFrame) || !g_controller.AnyPressed()) return;
+
+	if (!g_modalOpened) {
+		if (g_controller.Pressed(ControllerInput::kBtnLeftThumb)) {
+			RequestSetAlwaysGenNewMaps(ctx, !g_alwaysGenNewMaps);
+		} else if (g_controller.Pressed(ControllerInput::kBtnRightThumb)) {
+			OpenSeedModal(ctx, true);
+		}
+		return;
+	}
+
+	if (!g_controllerActiveInModal) {
+		g_controllerActiveInModal = true;
+		g_modalNeedsSync = true;
+	}
+
+	if (g_controller.Pressed(ControllerInput::kBtnB)) {
+		CloseSeedModal(ctx);
+		return;
+	}
+
+	const int totalItems = g_showRecent ? static_cast<int>(g_lib.recent.size()) : static_cast<int>(g_lib.favorites.size());
+	const int totalPages = (totalItems <= 0) ? 1 : ((totalItems + kRowsPerPage - 1) / kRowsPerPage);
+	int rowsOnPage = totalItems - g_page * kRowsPerPage;
+	if (rowsOnPage < 0) rowsOnPage = 0;
+	if (rowsOnPage > kRowsPerPage) rowsOnPage = kRowsPerPage;
+
+	if (g_controller.Pressed(ControllerInput::kBtnDpadUp)) {
+		if (rowsOnPage > 0) {
+			g_selectedRow = (g_selectedRow - 1 + rowsOnPage) % rowsOnPage;
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnDpadDown)) {
+		if (rowsOnPage > 0) {
+			g_selectedRow = (g_selectedRow + 1) % rowsOnPage;
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnDpadLeft)) {
+		if (g_page > 0) {
+			--g_page;
+			g_selectedRow = 0;
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnDpadRight)) {
+		if (g_page + 1 < totalPages) {
+			++g_page;
+			g_selectedRow = 0;
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnLeftShoulder)) {
+		if (!g_chars.empty()) {
+			g_charIndex = (g_charIndex - 1 + static_cast<int>(g_chars.size())) % static_cast<int>(g_chars.size());
+			g_editingSeed = 0;
+			UpdateSeedBarUi(ctx);
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnRightShoulder)) {
+		if (!g_chars.empty()) {
+			g_charIndex = (g_charIndex + 1) % static_cast<int>(g_chars.size());
+			g_editingSeed = 0;
+			UpdateSeedBarUi(ctx);
+			UpdateSeedModalUi(ctx);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnBack)) {
+		g_showRecent = !g_showRecent;
+		g_page = 0;
+		g_selectedRow = 0;
+		g_editingSeed = 0;
+		UpdateSeedModalUi(ctx);
+	} else if (g_controller.Pressed(ControllerInput::kBtnX)) {
+		PerformQuickSaveCurrentSeed(ctx);
+	} else if (g_controller.Pressed(ControllerInput::kBtnA)) {
+		if (rowsOnPage > 0) {
+			UseRowInModal(ctx, g_selectedRow);
+		}
+	} else if (g_controller.Pressed(ControllerInput::kBtnY)) {
+		if (!g_showRecent && rowsOnPage > 0) {
+			DelRowInModal(ctx, g_selectedRow);
+		}
 	}
 }
 
@@ -1290,14 +1519,14 @@ static void SyncMainMenuOnUiThread(const D2RL::PluginContext* ctx, void*) noexce
 		g_panels->closePanel(ctx, g_barHandle);
 		g_barWidget = D2RL::Widgets::InvalidHandle;
 		g_barNeedsSync = false;
+		g_controller.ResetState();
 		if (g_modalOpened) {
-			g_panels->closePanel(ctx, g_modalHandle);
-			g_modalOpened = false;
-			g_modalNeedsSync = false;
-			g_modalOpenAtomic.store(false, std::memory_order_release);
-			g_modalWidget = D2RL::Widgets::InvalidHandle;
-			g_editingSeed = 0;
+			CloseSeedModal(ctx);
 		}
+	}
+
+	if (showBar) {
+		PollControllerOnUiThread(ctx);
 	}
 }
 
@@ -1309,7 +1538,8 @@ static void __cdecl OnOverlayFrame(const D2RL::PluginContext* ctx, const D2RL::O
 	                    g_rescanSavesPending.load(std::memory_order_acquire) ||
 	                    (g_toggleApplyStage != 0) ||
 	                    g_syncToggleFromLoader;
-	if ((urgent || f >= g_lastSyncFrame + 5) && g_threads != nullptr) {
+	const uint64_t pollStep = (!g_inGame.load(std::memory_order_acquire) && g_cfgControllerEnabled && g_controller.IsAvailable()) ? 2 : 5;
+	if ((urgent || f >= g_lastSyncFrame + pollStep) && g_threads != nullptr) {
 		bool expected = false;
 		if (g_uiSyncPending.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
 			g_lastSyncFrame = f;
@@ -1394,20 +1624,7 @@ static auto __cdecl OnUiMessage(const D2RL::PluginContext* ctx, const D2RL::Shar
 	} else if (std::strcmp(cmd, "ToggleNewMaps") == 0) {
 		RequestSetAlwaysGenNewMaps(ctx, !g_alwaysGenNewMaps);
 	} else if (std::strcmp(cmd, "OpenModal") == 0) {
-		RefreshCharacters(true);
-		UpdateSeedBarUi(ctx);
-		g_editingSeed = 0;
-		{
-			std::lock_guard<std::mutex> lock(g_titleMutex);
-			g_titleDraft.clear();
-		}
-		g_modalWidget = D2RL::Widgets::InvalidHandle;
-		if (g_panels->openPanel(ctx, g_modalHandle) == D2RL::Panels::Result::Success) {
-			g_modalOpened = true;
-			g_modalNeedsSync = true;
-			g_modalOpenAtomic.store(true, std::memory_order_release);
-			UpdateSeedModalUi(ctx);
-		}
+		OpenSeedModal(ctx, false);
 	} else if (std::strcmp(cmd, "SaveFav") == 0) {
 		PerformSaveFavorite(ctx);
 	} else if (std::strcmp(cmd, "TabToggle") == 0) {
@@ -1422,16 +1639,7 @@ static auto __cdecl OnUiMessage(const D2RL::PluginContext* ctx, const D2RL::Shar
 		++g_page;
 		UpdateSeedModalUi(ctx);
 	} else if (std::strncmp(cmd, "Use", 3) == 0 && cmd[3] >= '0' && cmd[3] < ('0' + kRowsPerPage)) {
-		const int idx = g_page * kRowsPerPage + (cmd[3] - '0');
-		if (!g_showRecent && idx < static_cast<int>(g_lib.favorites.size())) {
-			const auto& f = g_lib.favorites[static_cast<size_t>(idx)];
-			ApplySeedToCurrentCharacter(ctx, f.seed, f.title.c_str(), f.difficulty);
-		} else if (g_showRecent && idx < static_cast<int>(g_lib.recent.size())) {
-			const auto& r = g_lib.recent[static_cast<size_t>(idx)];
-			const auto* fav = g_lib.FindFavorite(r.seed);
-			const std::string& diff = (fav != nullptr && !fav->difficulty.empty()) ? fav->difficulty : r.difficulty;
-			ApplySeedToCurrentCharacter(ctx, r.seed, "recent", diff);
-		}
+		UseRowInModal(ctx, cmd[3] - '0');
 	} else if (std::strncmp(cmd, "Edit", 4) == 0 && cmd[4] >= '0' && cmd[4] < ('0' + kRowsPerPage)) {
 		const int idx = g_page * kRowsPerPage + (cmd[4] - '0');
 		if (!g_showRecent && idx < static_cast<int>(g_lib.favorites.size())) {
@@ -1453,14 +1661,7 @@ static auto __cdecl OnUiMessage(const D2RL::PluginContext* ctx, const D2RL::Shar
 			UpdateSeedModalUi(ctx);
 		}
 	} else if (std::strncmp(cmd, "Del", 3) == 0 && cmd[3] >= '0' && cmd[3] < ('0' + kRowsPerPage)) {
-		const int idx = g_page * kRowsPerPage + (cmd[3] - '0');
-		if (!g_showRecent && idx < static_cast<int>(g_lib.favorites.size())) {
-			const uint32_t removed = g_lib.favorites[static_cast<size_t>(idx)].seed;
-			if (g_editingSeed == removed) g_editingSeed = 0;
-			g_lib.RemoveFavorite(removed);
-			UpdateSeedBarUi(ctx);
-			UpdateSeedModalUi(ctx);
-		}
+		DelRowInModal(ctx, cmd[3] - '0');
 	}
 
 	return D2RL::SharedEvents::UiMessageAction::Consume;
@@ -1508,6 +1709,9 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	}
 
 	LoadPluginConfig(context);
+	if (g_cfgControllerEnabled) {
+		g_controller.Init();
+	}
 	g_alwaysGenNewMaps = SeedMgr::ReadAlwaysGenerateNewMapsFromToml(false);
 	g_lib.maxRecent = g_cfgMaxRecent;
 	g_lib.Load();
